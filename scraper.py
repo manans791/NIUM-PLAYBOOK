@@ -72,21 +72,31 @@ def _format_country_url(name: str) -> str:
 
 # ─── Scraper ──────────────────────────────────────────────────────────────────
 
-def _parse_method_page(soup, country_name, method_label):
-    """Parse a single atlas.nium.com method page and return raw_rows."""
+def _dedupe(seq):
+    """Drop repeats while keeping first-seen order."""
+    return list(dict.fromkeys(x for x in seq if x))
+
+
+def _parse_method_panel(panel, country_name, method_label):
+    """Parse ONE payment-method panel (e.g. '<prefix>-payout-panel-2').
+
+    Every lookup is scoped to `panel`. The country page renders all methods
+    in the DOM at once, so an unscoped soup.find_all() picks up currencies,
+    timings and modes belonging to other methods.
+    """
     rows = []
 
-    # ── Currencies ───────────────────────────────────────────────────────────
-    currencies = [
+    # ── Currencies (this method only) ────────────────────────────────────────
+    currencies = _dedupe(
         span.get("data-atlas-currency", "")
-        for span in soup.find_all("span", attrs={"data-atlas-currency": True})
-    ]
-    currency_str = ", ".join(c for c in currencies if c)
+        for span in panel.find_all("span", attrs={"data-atlas-currency": True})
+    )
+    currency_str = ", ".join(currencies)
 
     # ── TAT (speed badge + description) ──────────────────────────────────────
     tat = ""
     tat_details = ""
-    timing_row = soup.find("div", class_=lambda c: c and "figma-route-summary__row--timing" in c)
+    timing_row = panel.find("div", class_=lambda c: c and "figma-route-summary__row--timing" in c)
     if timing_row:
         timing_div = timing_row.find("div", class_=lambda c: c and "figma-route-summary__timing" in c)
         if timing_div:
@@ -101,9 +111,9 @@ def _parse_method_page(soup, country_name, method_label):
                     if p.get_text(strip=True)
                 )
 
-    # ── Supported modes (from the mode tablist) ───────────────────────────────
+    # ── Supported modes (from this method's mode tablist) ─────────────────────
     supported_modes = []
-    for tablist in soup.find_all(attrs={"role": "tablist"}):
+    for tablist in panel.find_all(attrs={"role": "tablist"}):
         label = (tablist.get("aria-label") or "").lower()
         if "supported modes" in label:
             for tab in tablist.find_all(attrs={"role": "tab"}):
@@ -111,7 +121,7 @@ def _parse_method_page(soup, country_name, method_label):
                 # Tab text is like "B2BBusiness to business" — take first 3 chars
                 mode = text[:3] if len(text) >= 3 else text
                 supported_modes.append(mode)
-    modes_str = ", ".join(supported_modes)
+    modes_str = ", ".join(_dedupe(supported_modes))
 
     base = {
         "Country":        country_name,
@@ -125,8 +135,8 @@ def _parse_method_page(soup, country_name, method_label):
     if tat_details:
         rows.append({**base, "Key": "Cutoff & delivery timing", "Value": tat_details})
 
-    # ── Transaction limits table ──────────────────────────────────────────────
-    table = soup.find("table", class_=lambda c: c and "atlas-route-limit" in c)
+    # ── Transaction limits table (this method only) ───────────────────────────
+    table = panel.find("table", class_=lambda c: c and "atlas-route-limit" in c)
     if table:
         mode_headers = []  # ["B2B", "B2P", "P2P", "P2B"]
         thead = table.find("thead")
@@ -163,7 +173,7 @@ def _parse_method_page(soup, country_name, method_label):
         "Beneficiary account type",
     }
 
-    for ledger_div in soup.find_all("div", class_=lambda c: c and "figma-ledger-row" in c):
+    for ledger_div in panel.find_all("div", class_=lambda c: c and "figma-ledger-row" in c):
         heading_tag = ledger_div.find(["h2", "h3"])
         if not heading_tag:
             continue
@@ -200,6 +210,26 @@ def _parse_method_page(soup, country_name, method_label):
     return rows
 
 
+def _parse_country_page(soup, country_name, audience_prefix):
+    """Parse every payment method for ONE audience from one country page.
+
+    The page contains two complete panel sets, 'fi-payout-*' and
+    'non_fi-payout-*'. audience_prefix selects which one to read, so the FI
+    and Non-FI datasets come out different.
+    """
+    rows = []
+    tab_pattern = re.compile(rf"^{audience_prefix}-payout-tab-(\d+)$")
+    for tab in soup.find_all(id=tab_pattern):
+        idx = tab_pattern.match(tab["id"]).group(1)
+        # Tab text is like "Bank account (ACH) | PHP" → method label is before " | "
+        method_label = tab.get_text(" ", strip=True).split(" | ")[0].strip()
+        panel = soup.find(id=f"{audience_prefix}-payout-panel-{idx}")
+        if panel is None or not method_label:
+            continue
+        rows.extend(_parse_method_panel(panel, country_name, method_label))
+    return rows
+
+
 def scrape_dataset(dataset_type, progress_bar, status_text):
     """
     Scrape atlas.nium.com for all countries.
@@ -214,7 +244,8 @@ def scrape_dataset(dataset_type, progress_bar, status_text):
     from webdriver_manager.chrome import ChromeDriverManager
     from bs4 import BeautifulSoup
 
-    fi_param = "&audience=fi" if dataset_type == "FI" else ""
+    # Each country page renders both audiences; pick the matching panel set.
+    audience_prefix = "fi" if dataset_type == "FI" else "non_fi"
 
     options = webdriver.ChromeOptions()
     options.add_argument("--headless=new")
@@ -226,65 +257,30 @@ def scrape_dataset(dataset_type, progress_bar, status_text):
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
     )
     driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    # Without this, driver.get() can block for minutes on one stuck page.
+    driver.set_page_load_timeout(SCRAPE_PAGE_TIMEOUT_SECONDS)
 
     raw_rows = []
     total    = len(COUNTRIES)
     failed   = []
 
-    for idx, country_name in enumerate(COUNTRIES):
-        pct = (idx + 1) / total
-        progress_bar.progress(pct, text=f"Scraping {dataset_type}: {country_name} ({idx+1}/{total})")
-        status_text.caption(f"⏳ {country_name}...")
+    try:
+        for idx, country_name in enumerate(COUNTRIES):
+            pct = (idx + 1) / total
+            progress_bar.progress(pct, text=f"Scraping {dataset_type}: {country_name} ({idx+1}/{total})")
+            status_text.caption(f"⏳ {country_name}...")
 
-        slug        = _format_country_url(country_name)
-        country_url = f"https://atlas.nium.com/country/{slug}"
-        if dataset_type == "FI":
-            country_url += "?audience=fi"
+            slug        = _format_country_url(country_name)
+            country_url = f"https://atlas.nium.com/country/{slug}"
 
-        # ── Step 1: load country page to discover available method IDs ────────
-        page_loaded = False
-        for attempt in range(SCRAPE_MAX_RETRIES):
-            try:
-                driver.get(country_url)
-                WebDriverWait(driver, SCRAPE_PAGE_TIMEOUT_SECONDS).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, "select"))
-                )
-                page_loaded = True
-                break
-            except Exception:
-                if attempt < SCRAPE_MAX_RETRIES - 1:
-                    time.sleep(SCRAPE_RETRY_DELAY_SECONDS)
-
-        if not page_loaded:
-            failed.append(country_name)
-            continue
-
-        soup = BeautifulSoup(driver.page_source, "html.parser")
-        select_el = soup.find("select")
-        if not select_el:
-            failed.append(country_name)
-            continue
-
-        method_options = [
-            (opt.get("value", "").strip(), opt.get_text(strip=True).split(" · ")[0].strip())
-            for opt in select_el.find_all("option")
-            if opt.get("value", "").strip()
-        ]
-        if not method_options:
-            failed.append(country_name)
-            continue
-
-        # ── Step 2: scrape each method by navigating to its direct URL ────────
-        for method_id, method_label in method_options:
-            method_url = f"https://atlas.nium.com/country/{slug}?method={method_id}{fi_param}"
-
+            # One page load per country: all payment methods are in the DOM.
             page_loaded = False
             for attempt in range(SCRAPE_MAX_RETRIES):
                 try:
-                    driver.get(method_url)
+                    driver.get(country_url)
                     WebDriverWait(driver, SCRAPE_PAGE_TIMEOUT_SECONDS).until(
                         EC.presence_of_element_located(
-                            (By.CSS_SELECTOR, ".figma-route-summary__row")
+                            (By.CSS_SELECTOR, f'[id^="{audience_prefix}-payout-panel-"]')
                         )
                     )
                     page_loaded = True
@@ -294,16 +290,22 @@ def scrape_dataset(dataset_type, progress_bar, status_text):
                         time.sleep(SCRAPE_RETRY_DELAY_SECONDS)
 
             if not page_loaded:
+                failed.append(country_name)
                 continue
 
             try:
-                method_soup = BeautifulSoup(driver.page_source, "html.parser")
-                method_rows = _parse_method_page(method_soup, country_name, method_label)
-                raw_rows.extend(method_rows)
+                soup = BeautifulSoup(driver.page_source, "html.parser")
+                country_rows = _parse_country_page(soup, country_name, audience_prefix)
             except Exception:
-                continue
+                country_rows = []
 
-    driver.quit()
+            if country_rows:
+                raw_rows.extend(country_rows)
+            else:
+                failed.append(country_name)
+    finally:
+        driver.quit()
+
     return raw_rows, failed
 
 

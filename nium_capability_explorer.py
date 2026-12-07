@@ -42,6 +42,9 @@ def load_data_cached():
 
     fi  = pd.read_excel(fi_path)
     nfi = pd.read_excel(nfi_path)
+    # The site labels speeds 'INSTANT' / 'SAME DAY'; the filters and README use 'Realtime' / 'T0'.
+    for _df in (fi, nfi):
+        _df['TAT'] = _df['TAT'].replace({'INSTANT': 'Realtime', 'SAME DAY': 'T0'})
     fi['_t']  = 'FI'
     nfi['_t'] = 'Non-FI'
     return fi, nfi
@@ -115,12 +118,27 @@ hr { margin: 0.5rem 0; opacity: 0.08; }
 # HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _currency_tokens(value):
+    """Split a Currency cell such as 'USD, EUR, GBP' into its individual codes."""
+    return {t.strip() for t in str(value).split(',') if t.strip()}
+
+
+def _matches_filter(d, col, values):
+    """Keep rows where col matches any of values. Currency cells hold lists, so split them."""
+    if col == 'Currency':
+        wanted = set(values)
+        return d[d[col].map(lambda v: bool(_currency_tokens(v) & wanted))]
+    return d[d[col].isin(values)]
+
+
 def get_cascaded_options(data, col, active_filters):
     """Return sorted unique values for col after applying all other active filters."""
     d = data.copy()
     for c, v in active_filters.items():
         if c != col and v:
-            d = d[d[c].isin(v)]
+            d = _matches_filter(d, c, v)
+    if col == 'Currency':
+        return sorted(set().union(*d[col].dropna().map(_currency_tokens)))
     return sorted(d[col].dropna().unique())
 
 
@@ -194,7 +212,7 @@ with r2:
         <div class="n-sc"><div class="l">Corridors</div><div class="v">{len(data):,}</div></div>
         <div class="n-sc"><div class="l">Countries</div><div class="v">{data['Country'].nunique()}</div></div>
         <div class="n-sc"><div class="l">Pay Modes</div><div class="v">{data['Payment Mode'].nunique()}</div></div>
-        <div class="n-sc"><div class="l">Currencies</div><div class="v">{data['Currency'].nunique()}</div></div>
+        <div class="n-sc"><div class="l">Currencies</div><div class="v">{len(set().union(*data['Currency'].dropna().map(_currency_tokens)))}</div></div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -234,7 +252,7 @@ st.markdown('</div>', unsafe_allow_html=True)
 df = data.copy()
 if countries:              df = df[df['Country'].isin(countries)]
 if modes:                  df = df[df['Payment Mode'].isin(modes)]
-if currencies:             df = df[df['Currency'].isin(currencies)]
+if currencies:             df = _matches_filter(df, 'Currency', currencies)
 if tats:                   df = df[df['TAT'].isin(tats)]
 if txn:                    df = df[df.apply(lambda r: all(t in str(r['Supported Modes']).split(', ') for t in txn), axis=1)]
 
